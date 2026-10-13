@@ -2160,3 +2160,57 @@ def test_the_seek_exemption_is_spent_by_the_reapply_it_was_for(monkeypatch, tmp_
         engine._invalidate(pid)
     engine.tick()
     assert calls[-1] is True
+
+
+def test_a_seek_the_watcher_never_saw_still_puts_the_filter_back_without_a_pause(
+    monkeypatch, tmp_path
+):
+    """zz-fluid-ipc.lua takes the filter off on the seek event and clears its
+    seek_hold file 0.15 s after playback restarts. Without VapourSynth a seek
+    shows a picture in ~0.14 s, so the file lives ~0.3 s -- about one tick.
+    A tick landing outside that window never sees a hold: only a missing
+    filter whose key never changed. Treating that as a fresh rebuild paused
+    playing video for ~1 s on a fair share of seeks (reported on 1.6.17)."""
+    from fluid_motion.core import watcher as watcher_mod
+
+    ipc = _FakeIpc(
+        {"container-fps": 23.976, "estimated-vf-fps": 23.976, "media-title": "a.mkv"}
+    )
+    settings = Settings(enabled=True, profile="2x", mpv_root=str(tmp_path))
+    engine = _tick_engine(monkeypatch, settings, ipc)
+    calls: list[bool] = []
+
+    def fake_apply(ipc_, settings_, mpv_root, *, pause_for_rebuild=True, **_kw):
+        calls.append(pause_for_rebuild)
+        ipc_.command("vf", "add", "@fluid:vapoursynth")
+        return Path(mpv_root) / "shaders" / "fluid_rife.vpy"
+
+    monkeypatch.setattr(watcher_mod, "apply", fake_apply)
+    engine.tick()
+    assert calls == [True]
+
+    # The script dropped the filter and its hold has already cleared.
+    ipc.vf = []
+    engine.tick()
+    assert calls == [True, False]
+
+    # A different file is not a seek: its resolution may need an engine.
+    ipc.vf = []
+    ipc.props["media-title"] = "next.mkv"
+    engine.tick()
+    assert calls[-1] is True
+
+    # Settings that changed while nobody was looking may need an engine too.
+    ipc.vf = []
+    engine.settings = Settings(enabled=True, profile="3x", mpv_root=str(tmp_path))
+    engine.tick()
+    assert calls[-1] is True
+
+    # A file mpv cannot name is not known to be the same file -- not even
+    # when the apply before was for an unnamed file as well.
+    ipc.vf = []
+    ipc.props["media-title"] = None
+    engine.tick()
+    ipc.vf = []
+    engine.tick()
+    assert calls[-2:] == [True, True]

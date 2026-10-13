@@ -163,6 +163,11 @@ class Engine:
         # was there: same file, same settings, engine already built -- so it
         # must not pause playback the way a possible engine compile does.
         self._seek_dropped: dict[int, Any] = {}
+        # pid -> the file the last successful apply was for. The watcher does
+        # not see every seek -- see _put_back -- so it also has to recognise
+        # one from the filter vanishing under an unchanged key, and that only
+        # means "same engine" while it is still the same file.
+        self._applied_media: dict[int, str] = {}
         # Per-pid (time-pos, drop-count, monotonic) of the last usable sample,
         # plus the smoothed ratios built from them. Both speed and drop rate
         # can only be had by differencing two observations, so they have to be
@@ -629,6 +634,7 @@ class Engine:
                 self._applied[pid] = key
                 self._retry_at.pop(pid, None)
                 self._seek_dropped.pop(pid, None)
+                self._applied_media[pid] = str((info or {}).get("media") or "")
             self._mark_settling()
             self._error = ""
         except IpcError as exc:
@@ -644,6 +650,33 @@ class Engine:
         finally:
             self._apply_lock.release()
         return True
+
+    def _put_back(self, pid: int, key: tuple, applied: Any, info: dict[str, Any]) -> bool:
+        """True when this apply only restores what a seek took off.
+
+        Same file, same settings: the engine is built and the rebuild is a
+        sub-second load, so it must not pause playback (1.6.17).
+
+        A seek reaches here two ways. Either a tick saw the hold-off and
+        recorded the key in _seek_dropped, or none did: zz-fluid-ipc.lua takes
+        the filter off on the seek event itself and clears its seek_hold file
+        0.15 s after playback restarts, and without VapourSynth a seek is back
+        on screen in ~0.14 s -- so the file lives about one tick (0.3 s) and
+        a tick often falls outside it. 1.6.17 knew only the first way, and on
+        every seek it missed it paused for a full rebuild: the ~1 s
+        pause/resume while seeking that the owner reported. All that is left
+        of such a seek is the filter gone while the key it was applied with
+        still holds, for the same file. A new file is not a seek -- its
+        resolution may need an engine compiled -- and an unnamed one cannot
+        be shown to be the same file.
+        """
+        with self._lock:
+            dropped = self._seek_dropped.get(pid)
+            media = self._applied_media.get(pid)
+        if dropped == key:
+            return True
+        current = str(info.get("media") or "")
+        return applied == key and bool(current) and media == current
 
     def _remove_from(self, pid: int, ipc: MpvIpc, *, announce: bool = False, wait: float = -1) -> bool:
         if not self._apply_lock.acquire(timeout=wait):
@@ -903,8 +936,6 @@ class Engine:
                 stale = applied != self._filter_key(want_multi)
                 missing = want_multi > 1 and not player.interpolation
                 if (stale or missing) and time.monotonic() >= retry_at:
-                    with self._lock:
-                        dropped = self._seek_dropped.get(player.pid)
                     # tick() already has a full snapshot for this player; apply()
                     # reads only the rate fields out of it, which are present.
                     if self._apply_to(
@@ -914,7 +945,9 @@ class Engine:
                         wait=apply_wait,
                         info=info,
                         root=root,
-                        pause_for_rebuild=dropped != self._filter_key(want_multi),
+                        pause_for_rebuild=not self._put_back(
+                            player.pid, self._filter_key(want_multi), applied, info
+                        ),
                     ):
                         player.interpolation = want_multi > 1
             elif player.interpolation or applied is not None:
@@ -932,6 +965,8 @@ class Engine:
                 self._retry_at.pop(pid, None)
             for pid in [p for p in self._seek_dropped if p not in live]:
                 self._seek_dropped.pop(pid, None)
+            for pid in [p for p in self._applied_media if p not in live]:
+                self._applied_media.pop(pid, None)
             for pid in [p for p in self._realtime if p not in live]:
                 self._realtime.pop(pid, None)
             for pid in [p for p in self._realtime_seen if p not in live]:
