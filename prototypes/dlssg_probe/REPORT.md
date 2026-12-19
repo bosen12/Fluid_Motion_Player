@@ -99,8 +99,13 @@ build\Release\dlssg_probe.exe pan60.rgba 1920 1080 2 out.rgba --every 2
 ```
 
 測試片用 ffmpeg 產生：一張有紋理的寬圖，以 `crop=1920:1080:x='n*8'` 做每幀 8 px 的平移，60 fps，輸出 raw RGBA。
-`--every 2` 每隔一幀才餵，被跳過的那一幀就是標準答案。mpv 的整合測試用 `--vf=vapoursynth=probe.vpy` 加上 `--o`
-編碼輸出，再用 ffmpeg 的 `psnr` 對照真正的 60 fps 版本。**測試片要標 `-colorspace bt709`**：沒標的話 ffmpeg 會用不同的矩陣解讀兩個檔，
-綠色通道整體偏差，所有幀都只剩 25 dB，看起來像外掛壞了。
+`--every 2` 每隔一幀才餵，被跳過的那一幀就是標準答案。mpv 的整合測試用 `--vf=vapoursynth=mpv_probe.vpy` 加上 `--o`
+編碼輸出（`DLSSG_PLUGIN` 指向 `build\Release\dlssg.dll`），再用 ffmpeg 的 `psnr` 對照真正的 60 fps 版本。
+
+兩個會讓測試看起來像外掛壞掉的陷阱：
+
+- **測試片要標 `-colorspace bt709`。** 沒標的話 ffmpeg 會用不同的矩陣解讀兩個檔，綠色通道整體偏差，所有幀都只剩 25 dB。
+- **`vapoursynth=` 後面不能接 `C:/...` 這種絕對路徑。** mpv 的濾鏡語法把冒號當參數分隔符，`/projects/...` 會被當成
+  `buffered-frames` 的值而直接 exit 1。用相對路徑（或 FM 的 `~~/` 寫法）。
 
 環境變數：`DLSSG_PROBE_TRACE=1` 逐步印出並打開 NGX 的日誌（會印到 stdout，在 mpv 裡就是終端機）。
