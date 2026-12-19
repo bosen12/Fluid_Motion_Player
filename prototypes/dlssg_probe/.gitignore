@@ -1,0 +1,6 @@
+# NVIDIA SDK files may not be redistributed stand-alone (RTX SDKs license 2(b)).
+# fetch_sdks.ps1 re-downloads them at pinned commits.
+third_party/
+build/
+out/
+*.log
