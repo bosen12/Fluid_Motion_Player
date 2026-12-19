@@ -1,11 +1,15 @@
 // Standalone harness for dlssg_core: raw RGBA frames in, raw RGBA frames out.
 //
-//   dlssg_probe <in.rgba> <width> <height> <multi> <out.rgba> [--every K] [--flip] [--max N]
+//   dlssg_probe <in.rgba> <width> <height> <multi> <out.rgba> [--every K] [--max N]
 //
 // --every K feeds only every K-th input frame. With K == multi the frames it
 // skipped are the ground truth for the ones DLSSG generates, so each
-// generated frame is scored (PSNR, RGB) against the real frame at that time.
-// The output stream is what playback would show: real, generated..., real.
+// generated frame is scored (PSNR, RGB) against the real frame at that time,
+// next to a cross-fade of the two real frames as the baseline any
+// interpolator has to beat. The output stream is what playback would show.
+//
+// Frames are split into planes before the clock starts and rejoined after it
+// stops: VapourSynth hands the plugin planes, so that is the cost to measure.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -13,7 +17,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -48,8 +51,7 @@ double psnr(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
 double pct(std::vector<double> v, double p) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
-    const size_t i = std::min(v.size() - 1, size_t(p * double(v.size() - 1) + 0.5));
-    return v[i];
+    return v[std::min(v.size() - 1, size_t(p * double(v.size() - 1) + 0.5))];
 }
 
 LONG WINAPI report_crash(EXCEPTION_POINTERS* ep) {
@@ -68,18 +70,16 @@ LONG WINAPI report_crash(EXCEPTION_POINTERS* ep) {
 
 int main(int argc, char** argv) {
     SetUnhandledExceptionFilter(report_crash);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the results
     if (argc < 6) {
-        std::fprintf(stderr, "usage: %s in.rgba width height multi out.rgba [--every K] [--flip] [--max N]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s in.rgba width height multi out.rgba [--every K] [--max N]\n", argv[0]);
         return 2;
     }
-    std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not swallow the results
     const std::string inPath = argv[1], outPath = argv[5];
     const uint32_t w = std::stoul(argv[2]), h = std::stoul(argv[3]), multi = std::stoul(argv[4]);
     uint32_t every = 1, maxFeed = 0xFFFFFFFF;
-    bool flip = false;
     for (int i = 6; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--every") && i + 1 < argc) every = std::stoul(argv[++i]);
-        else if (!std::strcmp(argv[i], "--flip")) flip = true;
         else if (!std::strcmp(argv[i], "--max") && i + 1 < argc) maxFeed = std::stoul(argv[++i]);
     }
 
@@ -89,22 +89,26 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "cannot open input or output\n");
         return 2;
     }
-    const size_t frameBytes = size_t(w) * h * 4;
+    const size_t frameBytes = size_t(w) * h * 4, planeBytes = size_t(w) * h;
 
     try {
         const std::wstring dir = exe_dir();
         CreateDirectoryW((dir + L"\\ngx_logs").c_str(), nullptr);
-        Interpolator interp(w, h, multi, dir, dir + L"\\ngx_logs", flip);
-        std::printf("adapter: %s  DLSSG MultiFrameCountMax=%u (up to %ux)  multi=%u every=%u flip=%d\n",
+        Interpolator interp(w, h, multi, dir, dir + L"\\ngx_logs");
+        std::printf("adapter: %s  DLSSG MultiFrameCountMax=%u (up to %ux)  multi=%u every=%u\n",
                     interp.adapterName().c_str(), interp.multiFrameCountMax(), interp.multiFrameCountMax() + 1,
-                    multi, every, flip ? 1 : 0);
+                    multi, every);
 
-        std::vector<std::vector<uint8_t>> window;  // the K input frames since the last fed one
-        std::vector<uint8_t> frame(frameBytes);
-        std::vector<std::vector<uint8_t>> gen;
-        std::vector<double> total, flowMs, gpuMs, upMs, rbMs, scores, blendScores;
-        std::vector<uint8_t> prevFed;
+        std::vector<std::vector<uint8_t>> window;  // input frames skipped since the last fed one
+        std::vector<uint8_t> frame(frameBytes), prevFed;
+        std::vector<uint8_t> planes(planeBytes * 3);
+        std::vector<std::vector<uint8_t>> genPlanes(multi - 1, std::vector<uint8_t>(planeBytes * 3));
+        std::vector<double> total, gpuMs, upMs, rbMs, scores, blendScores;
         uint64_t index = 0, fed = 0;
+        const Sink sink = [&](uint32_t gen, int plane, const uint8_t* rows, size_t pitch) {
+            uint8_t* dst = genPlanes[gen].data() + planeBytes * plane;
+            for (uint32_t y = 0; y < h; ++y) std::memcpy(dst + size_t(y) * w, rows + y * pitch, w);
+        };
         while (fed < maxFeed && in.read(reinterpret_cast<char*>(frame.data()), std::streamsize(frameBytes))) {
             const bool feedThis = (index % every) == 0;
             ++index;
@@ -112,28 +116,32 @@ int main(int argc, char** argv) {
                 window.push_back(frame);
                 continue;
             }
+            for (size_t i = 0; i < planeBytes; ++i)
+                for (int c = 0; c < 3; ++c) planes[planeBytes * c + i] = frame[4 * i + c];
+            const Planes p{{planes.data(), planes.data() + planeBytes, planes.data() + 2 * planeBytes},
+                           {ptrdiff_t(w), ptrdiff_t(w), ptrdiff_t(w)}};
             Timings t;
-            const bool produced = interp.push(frame.data(), fed == 0, gen, &t);
+            const bool produced = interp.push(p, fed == 0, sink, &t);
             ++fed;
             if (produced) {
                 total.push_back(t.totalMs);
-                flowMs.push_back(t.flowMs);
-                gpuMs.push_back(t.gpuEvalMs);
+                gpuMs.push_back(t.gpuMs);
                 upMs.push_back(t.uploadMs);
                 rbMs.push_back(t.readbackMs);
-                for (size_t g = 0; g < gen.size(); ++g) {
-                    out.write(reinterpret_cast<const char*>(gen[g].data()), std::streamsize(frameBytes));
+                for (uint32_t g = 0; g + 1 < multi; ++g) {
+                    std::vector<uint8_t> rgba(frameBytes);
+                    for (size_t i = 0; i < planeBytes; ++i) {
+                        for (int c = 0; c < 3; ++c) rgba[4 * i + c] = genPlanes[g][planeBytes * c + i];
+                        rgba[4 * i + 3] = 255;
+                    }
+                    out.write(reinterpret_cast<const char*>(rgba.data()), std::streamsize(frameBytes));
                     if (every == multi && g < window.size()) {
-                        scores.push_back(psnr(gen[g], window[g]));
-                        // Baseline any interpolator has to beat: a straight
-                        // cross-fade between the two real frames.
+                        scores.push_back(psnr(rgba, window[g]));
                         std::vector<uint8_t> blend(frameBytes);
                         const double a = double(g + 1) / double(multi);
                         for (size_t i = 0; i < frameBytes; ++i)
                             blend[i] = uint8_t(std::lround((1.0 - a) * prevFed[i] + a * frame[i]));
                         blendScores.push_back(psnr(blend, window[g]));
-                        if (std::getenv("DLSSG_PROBE_DIAG") && scores.size() <= 5)
-                            std::printf("diag pair %zu: gen-vs-prev %.2f  gen-vs-next %.2f  gen-vs-truth %.2f\n", scores.size(), psnr(gen[g], prevFed), psnr(gen[g], frame), scores.back());
                     }
                 }
             }
@@ -146,8 +154,7 @@ int main(int argc, char** argv) {
         std::printf("per pair (ms)   median   p95\n");
         std::printf("  total        %7.2f %7.2f\n", pct(total, 0.5), pct(total, 0.95));
         std::printf("  upload(cpu)  %7.2f %7.2f\n", pct(upMs, 0.5), pct(upMs, 0.95));
-        std::printf("  flow(nvof)   %7.2f %7.2f\n", pct(flowMs, 0.5), pct(flowMs, 0.95));
-        std::printf("  gpu mv+dlssg %7.2f %7.2f\n", pct(gpuMs, 0.5), pct(gpuMs, 0.95));
+        std::printf("  gpu          %7.2f %7.2f\n", pct(gpuMs, 0.5), pct(gpuMs, 0.95));
         std::printf("  readback     %7.2f %7.2f\n", pct(rbMs, 0.5), pct(rbMs, 0.95));
         if (!scores.empty()) {
             double s = 0, b = 0;

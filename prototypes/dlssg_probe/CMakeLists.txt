@@ -13,7 +13,7 @@ if(NOT EXISTS ${DLSS}/include/nvsdk_ngx.h)
 endif()
 
 add_library(dlssg_core STATIC src/dlssg_core.cpp)
-target_include_directories(dlssg_core PUBLIC src PRIVATE ${DLSS}/include ${TP}/nvof)
+target_include_directories(dlssg_core PUBLIC src PRIVATE ${DLSS}/include)
 target_link_libraries(dlssg_core PUBLIC ${DLSS}/lib/nvsdk_ngx_d.lib d3d12 dxgi d3dcompiler)
 target_compile_definitions(dlssg_core PRIVATE UNICODE _UNICODE)
 target_compile_options(dlssg_core PRIVATE /W4 /permissive-)

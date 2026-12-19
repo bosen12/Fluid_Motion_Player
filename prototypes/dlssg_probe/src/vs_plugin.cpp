@@ -1,4 +1,4 @@
-// VapourSynth wrapper around dlssg_core: dlssg.Interpolate(clip, multi=2, flip=0).
+// VapourSynth wrapper around dlssg_core: dlssg.Interpolate(clip, multi=2).
 //
 // The input must be constant-size RGB24 (convert with core.resize first, the
 // way FM's RIFE path converts to RGBH). The output has multi times as many
@@ -7,9 +7,11 @@
 //
 // DLSSG is temporal: it interpolates between the frame it was given before
 // and the one it is given now. Requests are served in order (fmFrameState),
-// so normal playback feeds every source frame exactly once. Any other access
-// pattern -- a seek, a random request -- re-primes the history with a reset,
-// which costs one extra evaluate and is otherwise correct.
+// so normal playback feeds every source frame exactly once and computes each
+// pair's generated frames together, straight into VapourSynth frames that are
+// cached until the next pair. Any other access pattern -- a seek, a random
+// request -- re-primes the history with a reset, which costs one extra
+// evaluate and is otherwise correct.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -34,8 +36,7 @@ struct Data {
     std::mutex lock;
     int lastFed = -1;  // source frame DLSSG holds as its history
     int cachedPair = -1;
-    std::vector<std::vector<uint8_t>> cached;
-    std::vector<uint8_t> scratch;
+    std::vector<VSFrame*> cached;  // owned; the generated frames of cachedPair
 };
 
 std::wstring module_dir() {
@@ -48,41 +49,32 @@ std::wstring module_dir() {
     return p.substr(0, p.find_last_of(L"\\/"));
 }
 
-void planar_to_rgba(const VSFrame* f, const VSAPI* api, uint8_t* dst, int w, int h) {
-    const uint8_t* p[3];
-    ptrdiff_t s[3];
+dlssg_probe::Planes planes_of(const VSFrame* f, const VSAPI* api) {
+    dlssg_probe::Planes p{};
     for (int c = 0; c < 3; ++c) {
-        p[c] = api->getReadPtr(f, c);
-        s[c] = api->getStride(f, c);
+        p.data[c] = api->getReadPtr(f, c);
+        p.stride[c] = api->getStride(f, c);
     }
-    for (int y = 0; y < h; ++y) {
-        uint8_t* row = dst + size_t(y) * w * 4;
-        const uint8_t *r = p[0] + y * s[0], *g = p[1] + y * s[1], *b = p[2] + y * s[2];
-        for (int x = 0; x < w; ++x) {
-            row[4 * x] = r[x];
-            row[4 * x + 1] = g[x];
-            row[4 * x + 2] = b[x];
-            row[4 * x + 3] = 255;
-        }
+    return p;
+}
+
+// Each output frame lasts 1/multi of the source frame it came from.
+void scale_duration(VSFrame* f, int multi, const VSAPI* api) {
+    VSMap* props = api->getFramePropertiesRW(f);
+    int err = 0;
+    int64_t num = api->mapGetInt(props, "_DurationNum", 0, &err);
+    int64_t den = err ? 0 : api->mapGetInt(props, "_DurationDen", 0, &err);
+    if (!err && den) {
+        vsh::muldivRational(&num, &den, 1, multi);
+        api->mapSetInt(props, "_DurationNum", num, maReplace);
+        api->mapSetInt(props, "_DurationDen", den, maReplace);
     }
 }
 
-void rgba_to_planar(const uint8_t* src, VSFrame* f, const VSAPI* api, int w, int h) {
-    uint8_t* p[3];
-    ptrdiff_t s[3];
-    for (int c = 0; c < 3; ++c) {
-        p[c] = api->getWritePtr(f, c);
-        s[c] = api->getStride(f, c);
-    }
-    for (int y = 0; y < h; ++y) {
-        const uint8_t* row = src + size_t(y) * w * 4;
-        uint8_t *r = p[0] + y * s[0], *g = p[1] + y * s[1], *b = p[2] + y * s[2];
-        for (int x = 0; x < w; ++x) {
-            r[x] = row[4 * x];
-            g[x] = row[4 * x + 1];
-            b[x] = row[4 * x + 2];
-        }
-    }
+void drop_cache(Data* d, const VSAPI* api) {
+    for (VSFrame* f : d->cached) api->freeFrame(f);
+    d->cached.clear();
+    d->cachedPair = -1;
 }
 
 const VSFrame* VS_CC get_frame(int n, int reason, void* instanceData, void**, VSFrameContext* ctx, VSCore* core,
@@ -102,61 +94,72 @@ const VSFrame* VS_CC get_frame(int n, int reason, void* instanceData, void**, VS
     if (!interpolate) {
         VSFrame* out = api->copyFrame(a, core);
         api->freeFrame(a);
-        VSMap* props = api->getFramePropertiesRW(out);
-        int err = 0;
-        int64_t num = api->mapGetInt(props, "_DurationNum", 0, &err);
-        int64_t den = err ? 0 : api->mapGetInt(props, "_DurationDen", 0, &err);
-        if (!err && den) {
-            vsh::muldivRational(&num, &den, 1, d->multi);
-            api->mapSetInt(props, "_DurationNum", num, maReplace);
-            api->mapSetInt(props, "_DurationDen", den, maReplace);
-        }
+        scale_duration(out, d->multi, api);
         return out;
     }
     const VSFrame* b = api->getFrameFilter(src + 1, d->node, ctx);
     const int w = d->vi.width, h = d->vi.height;
 
-    VSFrame* out = api->newVideoFrame(&d->vi.format, w, h, a, core);
+    // A hard cut between the pair. DLSSG does not detect one: measured on a
+    // cut between two unrelated pans, the generated frame scored 11.5 / 11.0
+    // dB against the frames either side and 19.8 dB against their 50/50 mix
+    // -- neither picture, nor a fade. So a cut flagged upstream (misc.SCDetect
+    // sets these, as FM's RIFE path already relies on) repeats the earlier
+    // frame, and the next pair re-primes DLSSG with a reset on its own
+    // because the history no longer matches.
+    {
+        int e1 = 0, e2 = 0;
+        const bool cut = api->mapGetInt(api->getFramePropertiesRO(a), "_SceneChangeNext", 0, &e1) == 1 ||
+                         api->mapGetInt(api->getFramePropertiesRO(b), "_SceneChangePrev", 0, &e2) == 1;
+        if (cut) {
+            VSFrame* out = api->copyFrame(a, core);
+            api->freeFrame(a);
+            api->freeFrame(b);
+            scale_duration(out, d->multi, api);
+            return out;
+        }
+    }
+    const VSFrame* result = nullptr;
     try {
         std::lock_guard<std::mutex> g(d->lock);
         if (d->cachedPair != src) {
-            std::vector<std::vector<uint8_t>> gen;
-            if (d->lastFed != src) {
-                planar_to_rgba(a, api, d->scratch.data(), w, h);
-                d->interp->push(d->scratch.data(), true, gen);
+            drop_cache(d, api);
+            std::vector<VSFrame*> frames(size_t(d->multi - 1));
+            for (auto& f : frames) f = api->newVideoFrame(&d->vi.format, w, h, a, core);
+            const dlssg_probe::Sink sink = [&](uint32_t gen, int plane, const uint8_t* rows, size_t pitch) {
+                vsh::bitblt(api->getWritePtr(frames[gen], plane), api->getStride(frames[gen], plane), rows,
+                            ptrdiff_t(pitch), size_t(w), size_t(h));
+            };
+            try {
+                if (d->lastFed != src) d->interp->push(planes_of(a, api), true, sink);
+                d->interp->push(planes_of(b, api), false, sink);
+            } catch (...) {
+                for (VSFrame* f : frames) api->freeFrame(f);
+                d->lastFed = -1;
+                throw;
             }
-            planar_to_rgba(b, api, d->scratch.data(), w, h);
-            d->interp->push(d->scratch.data(), false, gen);
             d->lastFed = src + 1;
-            d->cached.swap(gen);
+            for (VSFrame* f : frames) {
+                scale_duration(f, d->multi, api);
+                VSMap* props = api->getFramePropertiesRW(f);
+                api->mapDeleteKey(props, "_SceneChangeNext");
+                api->mapDeleteKey(props, "_SceneChangePrev");
+            }
+            d->cached = std::move(frames);
             d->cachedPair = src;
         }
-        rgba_to_planar(d->cached[phase - 1].data(), out, api, w, h);
+        result = api->addFrameRef(d->cached[size_t(phase - 1)]);
     } catch (const std::exception& e) {
         api->setFilterError((std::string("dlssg: ") + e.what()).c_str(), ctx);
-        api->freeFrame(out);
-        out = nullptr;
     }
     api->freeFrame(a);
     api->freeFrame(b);
-    if (out) {
-        VSMap* props = api->getFramePropertiesRW(out);
-        int err = 0;
-        int64_t num = api->mapGetInt(props, "_DurationNum", 0, &err);
-        int64_t den = err ? 0 : api->mapGetInt(props, "_DurationDen", 0, &err);
-        if (!err && den) {
-            vsh::muldivRational(&num, &den, 1, d->multi);
-            api->mapSetInt(props, "_DurationNum", num, maReplace);
-            api->mapSetInt(props, "_DurationDen", den, maReplace);
-        }
-        api->mapDeleteKey(props, "_SceneChangeNext");
-        api->mapDeleteKey(props, "_SceneChangePrev");
-    }
-    return out;
+    return result;
 }
 
 void VS_CC free_filter(void* instanceData, VSCore*, const VSAPI* api) {
     auto* d = static_cast<Data*>(instanceData);
+    drop_cache(d, api);
     api->freeNode(d->node);
     delete d;
 }
@@ -168,7 +171,6 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     const VSVideoInfo* vi = api->getVideoInfo(d->node);
     d->multi = int(api->mapGetInt(in, "multi", 0, &err));
     if (err) d->multi = 2;
-    const bool flip = api->mapGetInt(in, "flip", 0, &err) != 0 && !err;
 
     auto fail = [&](const std::string& m) {
         api->mapSetError(out, ("dlssg: " + m).c_str());
@@ -184,11 +186,10 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     d->inFrames = vi->numFrames;
     d->vi.numFrames = vi->numFrames * d->multi;
     if (vi->fpsNum > 0) vsh::muldivRational(&d->vi.fpsNum, &d->vi.fpsDen, d->multi, 1);
-    d->scratch.resize(size_t(vi->width) * vi->height * 4);
     try {
         const std::wstring dir = module_dir();
         d->interp = std::make_unique<dlssg_probe::Interpolator>(uint32_t(vi->width), uint32_t(vi->height),
-                                                                uint32_t(d->multi), dir, dir, flip);
+                                                                uint32_t(d->multi), dir, dir);
     } catch (const std::exception& e) {
         return fail(e.what());
     }
@@ -201,7 +202,6 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
     vspapi->configPlugin("com.fluidmotion.dlssg", "dlssg", "DLSS Frame Generation for video (probe)",
-                         VS_MAKE_VERSION(0, 1), VAPOURSYNTH_API_VERSION, 0, plugin);
-    vspapi->registerFunction("Interpolate", "clip:vnode;multi:int:opt;flip:int:opt;", "clip:vnode;", create,
-                             nullptr, plugin);
+                         VS_MAKE_VERSION(0, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
+    vspapi->registerFunction("Interpolate", "clip:vnode;multi:int:opt;", "clip:vnode;", create, nullptr, plugin);
 }
