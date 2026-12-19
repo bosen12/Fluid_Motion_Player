@@ -44,6 +44,7 @@ using Sink = std::function<void(uint32_t gen, int plane, const uint8_t* rows, si
 class Interpolator {
 public:
     // multi is the output/input frame ratio: 2 = one generated frame per pair.
+    // It is capped at what this GPU's DLSSG supports; multi() is what applies.
     Interpolator(uint32_t width, uint32_t height, uint32_t multi, const std::wstring& runtimeDir,
                  const std::wstring& logDir);
     ~Interpolator();

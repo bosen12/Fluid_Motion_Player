@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string inPath = argv[1], outPath = argv[5];
-    const uint32_t w = std::stoul(argv[2]), h = std::stoul(argv[3]), multi = std::stoul(argv[4]);
+    const uint32_t w = std::stoul(argv[2]), h = std::stoul(argv[3]), asked = std::stoul(argv[4]);
     uint32_t every = 1, maxFeed = 0xFFFFFFFF;
     for (int i = 6; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--every") && i + 1 < argc) every = std::stoul(argv[++i]);
@@ -94,10 +94,11 @@ int main(int argc, char** argv) {
     try {
         const std::wstring dir = exe_dir();
         CreateDirectoryW((dir + L"\\ngx_logs").c_str(), nullptr);
-        Interpolator interp(w, h, multi, dir, dir + L"\\ngx_logs");
-        std::printf("adapter: %s  DLSSG MultiFrameCountMax=%u (up to %ux)  multi=%u every=%u\n",
+        Interpolator interp(w, h, asked, dir, dir + L"\\ngx_logs");
+        const uint32_t multi = interp.multi();  // capped at the GPU's DLSSG limit
+        std::printf("adapter: %s  DLSSG MultiFrameCountMax=%u (up to %ux)  multi=%u (asked %u) every=%u\n",
                     interp.adapterName().c_str(), interp.multiFrameCountMax(), interp.multiFrameCountMax() + 1,
-                    multi, every);
+                    multi, asked, every);
 
         std::vector<std::vector<uint8_t>> window;  // input frames skipped since the last fed one
         std::vector<uint8_t> frame(frameBytes), prevFed;

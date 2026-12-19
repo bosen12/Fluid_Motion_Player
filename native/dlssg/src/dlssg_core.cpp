@@ -384,12 +384,15 @@ struct Interpolator::Impl {
         }
         unsigned int m = 0;
         params->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &m);
+        if (m == 0) throw std::runtime_error("DLSS Frame Generation reports no generated frames on this GPU");
         mfMax = m;
-        if (count > m) {
-            throw std::runtime_error("multi=" + std::to_string(count + 1) + " exceeds this GPU's DLSSG maximum of " +
-                                     std::to_string(m + 1) + "x");
-        }
+        // Capped, not refused: RTX 40 reports 1 (2x only), RTX 50 reports 5
+        // (up to 6x). A 3x profile on a 40-series card should interpolate at
+        // 2x, not stop interpolating with mpv saying "could not init VS".
+        if (count > m) count = m;
+    }
 
+    void create_feature() {
         params->Set(NVSDK_NGX_DLSSG_Parameter_ResourceAlwaysProvided_Flags,
                     static_cast<unsigned int>(NVSDK_NGX_DLSSG_ResourceFlags_Backbuffer |
                                               NVSDK_NGX_DLSSG_ResourceFlags_MVecs |
@@ -493,6 +496,11 @@ Interpolator::Interpolator(uint32_t width, uint32_t height, uint32_t multi, cons
         check(m.dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m.fence)), "CreateFence");
         m.evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
+        // Before anything sized by the generated-frame count: NGX may lower it.
+        trace("init_ngx");
+        m.init_ngx(runtimeDir, logDir, mfMax_);
+        multi_ = m.count + 1;
+
         constexpr auto uavFlag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         for (auto& p : m.inPlanes) p = m.texture(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, kSrv);
         m.color = m.texture(DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag, kSrv);
@@ -518,8 +526,8 @@ Interpolator::Interpolator(uint32_t width, uint32_t height, uint32_t multi, cons
         trace("create_pipeline");
         m.create_pipeline();
         m.clear_guides();
-        trace("init_ngx");
-        m.init_ngx(runtimeDir, logDir, mfMax_);
+        trace("create_feature");
+        m.create_feature();
         trace("ready");
     } catch (...) {
         delete impl_;

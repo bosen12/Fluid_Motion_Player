@@ -1,4 +1,6 @@
 // VapourSynth wrapper around dlssg_core: dlssg.Interpolate(clip, multi=2).
+// multi is capped at the GPU's DLSSG limit; output length / input length
+// is the ratio that actually applies.
 //
 // The input must be constant-size RGB24 (convert with core.resize first, the
 // way FM's RIFE path converts to RGBH). The output has multi times as many
@@ -182,10 +184,6 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     if (d->multi < 2 || d->multi > 6) return fail("multi must be 2..6");
     if (vi->numFrames < 1) return fail("empty clip");
 
-    d->vi = *vi;
-    d->inFrames = vi->numFrames;
-    d->vi.numFrames = vi->numFrames * d->multi;
-    if (vi->fpsNum > 0) vsh::muldivRational(&d->vi.fpsNum, &d->vi.fpsDen, d->multi, 1);
     try {
         const std::wstring dir = module_dir();
         d->interp = std::make_unique<dlssg_probe::Interpolator>(uint32_t(vi->width), uint32_t(vi->height),
@@ -193,6 +191,13 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     } catch (const std::exception& e) {
         return fail(e.what());
     }
+    // The GPU may allow less than was asked (RTX 40: 2x). The output length
+    // says which applies, so a script can read the ratio back.
+    d->multi = int(d->interp->multi());
+    d->vi = *vi;
+    d->inFrames = vi->numFrames;
+    d->vi.numFrames = vi->numFrames * d->multi;
+    if (vi->fpsNum > 0) vsh::muldivRational(&d->vi.fpsNum, &d->vi.fpsDen, d->multi, 1);
     VSFilterDependency deps[] = {{d->node, rpGeneral}};
     Data* raw = d.release();
     api->createVideoFilter(out, "Interpolate", &raw->vi, get_frame, free_filter, fmFrameState, deps, 1, raw, core);

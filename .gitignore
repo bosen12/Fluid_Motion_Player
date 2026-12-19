@@ -43,3 +43,7 @@ AppData/
 
 # Local preview-server config for the docs/ site. Machine-specific.
 .claude/
+
+# Built by native/dlssg/build.ps1; contains NVIDIA NGX object code, shipped
+# only inside the app bundle.
+fluid_motion/resources/dlssg/

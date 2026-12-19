@@ -66,11 +66,23 @@ def rife_modulus(model: int) -> int:
 # cross-vendor one -- see the warning in render_vpy.
 BACKEND_TRT = "trt"
 BACKEND_NCNN = "ncnn"
+# Not RIFE at all: NVIDIA's DLSS Frame Generation, through the dlssg
+# VapourSynth plugin built from native/dlssg. Only ever chosen explicitly --
+# see resolve_backend -- and native/dlssg/REPORT.md for what was measured.
+BACKEND_DLSSG = "dlssg"
 
 # What the user-facing setting may hold. "auto" resolves against the adapters
-# actually present; the other two override a machine where that answer is
-# wrong.
-BACKEND_SETTINGS = ("auto", "nvidia", "amd")
+# actually present; "nvidia" and "amd" override a machine where that answer is
+# wrong; "dlssg" opts in to DLSS Frame Generation.
+BACKEND_SETTINGS = ("auto", "nvidia", "amd", "dlssg")
+
+# Where the dlssg plugin and NVIDIA's runtime live under a player's mpv root.
+# A subfolder on purpose: VapourSynth autoloads every DLL directly in
+# vs-plugins, and nvngx_dlssg.dll is not a plugin. The plugin hands NGX its
+# own directory as the search path, so the two have to sit together.
+DLSSG_DIR = ("vs-plugins", "dlssg")
+DLSSG_PLUGIN = "dlssg.dll"
+DLSSG_RUNTIME = "nvngx_dlssg.dll"
 
 
 def backend_label(backend: str) -> str:
@@ -81,6 +93,8 @@ def backend_label(backend: str) -> str:
     OSD line was left hardcoded to "TensorRT" when the ncnn path went in, so
     an AMD machine was told it was running a backend it does not have.
     """
+    if backend == BACKEND_DLSSG:
+        return "DLSS Frame Generation"
     return "ncnn / Vulkan" if backend == BACKEND_NCNN else "TensorRT"
 
 
@@ -194,6 +208,12 @@ def resolve_backend(setting: str, vendors: set[str] | frozenset[str]) -> str:
     also resolves to TensorRT: it is what shipped, so a failed probe cannot
     move a working machine onto an untested path.
     """
+    if setting == "dlssg":
+        # Explicit only, so "auto" keeps meaning exactly what it did: a
+        # machine that works today is never moved onto this path by a
+        # detection result. It is NVIDIA-only (RTX 40 and later); diagnose()
+        # reports a machine where it cannot run rather than this guessing.
+        return BACKEND_DLSSG
     if setting == "nvidia":
         return BACKEND_TRT
     if setting == "amd":
@@ -323,6 +343,89 @@ RIFE = _fm_seeded_rife(RIFE, r"__ENGINE_DIR__")
 '''
 
 
+def _render_dlssg(params: RifeParams, multi: int, mpv_root: str) -> str:
+    """The DLSS Frame Generation script.
+
+    Same frame of reference as the RIFE script below -- video_in, the colour
+    matrix guess, scene detection on luma copied onto the converted clip, the
+    Trim around mpv's fake length, AssumeFPS, YUV420P10 back to mpv -- so the
+    two differ only where the interpolators do:
+
+    - RGB24, not RGBH: DLSSG's backbuffer is 8-bit RGBA.
+    - No vsmlrt, no engine folder, no CUDA-graph gate: nothing is compiled
+      ahead of time and there are no CUDA graphs to turn off.
+    - The plugin caps multi at what this GPU's DLSSG allows (RTX 40: 2x,
+      RTX 50: up to 6x), so the output rate is read back from the clip's
+      length rather than assumed from MULTI.
+    - Scene cuts matter more than for RIFE: DLSSG does not detect one and
+      produced a frame matching neither side of a hard cut (11 dB against
+      both). The plugin repeats the earlier frame where SCDetect flags one.
+    - VapourSynth's thread count is left alone. The plugin serialises itself
+      (fmFrameState) and any request order is correct; the resizes around it
+      are what gains from threads, and at 4K they are the larger cost.
+    """
+    gpu_note = params.gpu_name or "unknown"
+    sub = "/".join(DLSSG_DIR)
+    return f'''# Fluid Motion — {backend_label(BACKEND_DLSSG)} (generated, do not edit)
+# GPU: {gpu_note}
+import os
+from fractions import Fraction
+
+import vapoursynth as vs
+from vapoursynth import core
+
+MPV_ROOT = r"{mpv_root}"
+DLSSG_PLUGIN = os.path.join(MPV_ROOT, "{sub}", "{DLSSG_PLUGIN}")
+if not hasattr(core, "dlssg"):
+    core.std.LoadPlugin(DLSSG_PLUGIN)
+
+core.max_cache_size = {int(params.cache_size_mb)}
+
+SC_THRESHOLD = {float(params.scene_threshold):.4f}
+MULTI = {int(multi)}
+
+if "video_in" not in globals():
+    raise RuntimeError("Fluid Motion expects mpv video_in")
+
+clip = video_in
+fps = Fraction(container_fps).limit_denominator(1000)
+
+is_hd = clip.width > 1024 or clip.height >= 600
+est_matrix = 1 if is_hd else 5
+clip = core.std.SetFrameProps(clip, _Matrix=est_matrix)
+
+if clip.format.color_family in (vs.YUV, vs.GRAY):
+    sc_clip = core.std.ShufflePlanes(clip, planes=0, colorfamily=vs.GRAY)
+else:
+    sc_clip = core.resize.Bilinear(clip, format=vs.GRAY8, matrix=est_matrix)
+sc_clip = sc_clip.misc.SCDetect(SC_THRESHOLD)
+
+if clip.format.color_family != vs.RGB:
+    clip = core.resize.Bicubic(clip, format=vs.RGB24, matrix_in=est_matrix)
+else:
+    clip = core.resize.Bicubic(clip, format=vs.RGB24)
+
+# mpv video_in reports a fake huge length; Trim so the plugin can address n / n+1.
+MAX_LEN = 2000000
+if clip.num_frames <= 0 or clip.num_frames > MAX_LEN:
+    clip = clip.std.Trim(length=MAX_LEN)
+    sc_clip = sc_clip.std.Trim(length=MAX_LEN)
+
+clip = clip.std.CopyFrameProps(sc_clip, ["_SceneChangePrev", "_SceneChangeNext"])
+
+applied = 1
+if MULTI >= 2:
+    src_frames = clip.num_frames
+    clip = core.dlssg.Interpolate(clip, multi=MULTI)
+    applied = clip.num_frames // src_frames
+
+_out_fps = (fps if fps > 0 else Fraction(24000, 1001)) * applied
+clip = core.std.AssumeFPS(clip, fpsnum=_out_fps.numerator, fpsden=_out_fps.denominator)
+clip = core.resize.Bicubic(clip, format=vs.YUV420P10, matrix=est_matrix)
+clip.set_output()
+'''
+
+
 def render_vpy(params: RifeParams, source_fps: Fraction | None = None, display_fps: float | None = None) -> str:
     multi, _video_player = target_multi(params.profile, source_fps, display_fps)
     engine = Path(params.engine_folder).as_posix() if params.engine_folder else ""
@@ -332,6 +435,8 @@ def render_vpy(params: RifeParams, source_fps: Fraction | None = None, display_f
     # MPV_ROOT = r"D:\" -- a SyntaxError that mpv reports only as
     # "could not init VS", with interpolation silently never loading.
     mpv_root = Path(params.mpv_root).as_posix() if params.mpv_root else ""
+    if params.backend == BACKEND_DLSSG:
+        return _render_dlssg(params, int(multi), mpv_root)
     engine_arg = f',\n        engine_folder=r"{engine}"' if engine else ""
     # CUDA graphs + parallel streams tile-flicker on RTX 50 (Blackwell); unknown
     # GPUs fail toward the same safe path instead of assuming they're fine.
