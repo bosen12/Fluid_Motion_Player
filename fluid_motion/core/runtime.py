@@ -4,9 +4,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from fluid_motion.core import gpu
 from fluid_motion.core.gpu import available_vendors, vulkan_available
 from fluid_motion.core.vs_script import (
+    BACKEND_DLSSG,
     BACKEND_NCNN,
+    DLSSG_DIR,
+    DLSSG_PLUGIN,
+    DLSSG_RUNTIME,
     resolve_backend,
     rife_label,
     rife_onnx_name,
@@ -58,13 +63,59 @@ def missing_labels(status: RuntimeStatus) -> list[str]:
     for a short list and not for the full panel.
     """
     labels = [c.label for c in status.checks if not c.ok and c.id not in MODEL_CHECKS]
-    if not any(c.ok for c in status.checks if c.id in MODEL_CHECKS):
+    models = [c for c in status.checks if c.id in MODEL_CHECKS]
+    # The DLSS backend has no model checks at all, and "none of zero passed"
+    # must not read as a missing RIFE model on a machine that needs none.
+    if models and not any(c.ok for c in models):
         labels.append("RIFE 模型")
     return labels
 
 
+def _dlssg_check(root: Path) -> Check:
+    """DLSS Frame Generation: the plugin, NVIDIA's runtime beside it, and an
+    NVIDIA GPU.
+
+    No vs-mlrt, TensorRT or RIFE model is involved, so none of those is asked
+    for. An empty vendor set means detection failed, not that there is no
+    NVIDIA card (see gpu.available_vendors) -- that is not grounds to call the
+    machine unready; the plugin itself reports a GPU without DLSS Frame
+    Generation when the filter is created.
+    """
+    folder = root.joinpath(*DLSSG_DIR)
+    plugin_ok = (folder / DLSSG_PLUGIN).is_file()
+    runtime_ok = (folder / DLSSG_RUNTIME).is_file()
+    vendors = available_vendors()
+    gpu_ok = not vendors or gpu.NVIDIA in vendors
+    if not gpu_ok:
+        detail = "需要 NVIDIA RTX 40 系列以上的顯示卡"
+    elif not plugin_ok or not runtime_ok:
+        detail = "需要 DLSS 補幀外掛與 NVIDIA 執行檔（可自動安裝）"
+    else:
+        detail = str(folder)
+    return Check("dlssg", "DLSS Frame Generation", gpu_ok and plugin_ok and runtime_ok, detail)
+
+
 def _exists(path: Path) -> bool:
     return path.is_file()
+
+
+def _python_check(root: Path) -> Check:
+    # Any embedded CPython, not specifically 3.12. install_vapoursynth pins
+    # 3.12 because that is what the VapourSynth R70 wheel targets, but this
+    # check also has to pass for a tree somebody assembled themselves -- and
+    # it is part of core_ok, so a hardcoded python312.dll would one day report
+    # a perfectly good runtime as "not ready" and refuse to interpolate, with
+    # the message pointing at Python rather than at the version pin.
+    # Longest name first so a versioned python31X.dll is reported in
+    # preference to the stable-ABI python3.dll that ships beside it.
+    python_dll = next(iter(sorted(root.glob("python3*.dll"), key=lambda p: -len(p.name))), None)
+    python_ok = (root / "python.exe").is_file() and python_dll is not None
+    return Check(
+        "python",
+        "mpv 內嵌 Python",
+        python_ok,
+        f"{root / 'python.exe'}（{python_dll.name}）" if python_ok else "缺少內嵌 Python",
+    )
 
 
 def diagnose(mpv_root: str | Path | None = None, *, backend: str | None = None) -> RuntimeStatus:
@@ -108,6 +159,11 @@ def diagnose(mpv_root: str | Path | None = None, *, backend: str | None = None) 
     checks.append(
         Check("scdetect", "場景偵測 (misc.SCDetect)", misc.is_file(), str(misc) if misc.is_file() else "缺少 MiscFilters.dll")
     )
+
+    if backend == BACKEND_DLSSG:
+        checks.append(_dlssg_check(root))
+        checks.append(_python_check(root))
+        return RuntimeStatus(mpv_root=str(root), ready=all(c.ok for c in checks), checks=checks)
 
     vsmlrt = None
     for candidate in (root / "vsmlrt.py", root / "vs-plugins" / "vsmlrt.py"):
@@ -177,24 +233,7 @@ def diagnose(mpv_root: str | Path | None = None, *, backend: str | None = None) 
         Check("rife426", rife_label(426), onnx426 is not None, str(onnx426) if onnx426 else "尚未下載 rife_v4.26.onnx")
     )
 
-    # Any embedded CPython, not specifically 3.12. install_vapoursynth pins
-    # 3.12 because that is what the VapourSynth R70 wheel targets, but this
-    # check also has to pass for a tree somebody assembled themselves -- and
-    # it is part of core_ok, so a hardcoded python312.dll would one day report
-    # a perfectly good runtime as "not ready" and refuse to interpolate, with
-    # the message pointing at Python rather than at the version pin.
-    # Longest name first so a versioned python31X.dll is reported in
-    # preference to the stable-ABI python3.dll that ships beside it.
-    python_dll = next(iter(sorted(root.glob("python3*.dll"), key=lambda p: -len(p.name))), None)
-    python_ok = (root / "python.exe").is_file() and python_dll is not None
-    checks.append(
-        Check(
-            "python",
-            "mpv 內嵌 Python",
-            python_ok,
-            f"{root / 'python.exe'}（{python_dll.name}）" if python_ok else "缺少內嵌 Python",
-        )
-    )
+    checks.append(_python_check(root))
 
     core_ok = all(c.ok for c in checks if c.id not in {"rife46", "rife425", "rife426"})
     ready = core_ok and (onnx46 is not None or onnx425 is not None or onnx426 is not None)

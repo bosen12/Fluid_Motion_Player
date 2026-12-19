@@ -179,3 +179,109 @@ def test_nothing_to_interpolate_passes_the_source_through():
          {"vs": vs, "core": core, "video_in": _Clip(log), "container_fps": 24000 / 1001})
     assert called == []
     assert _assumed_fps(log) == Fraction(24000, 1001).limit_denominator(1000)
+
+
+# -- readiness ---------------------------------------------------------------
+def _player_tree(root):
+    """An mpv root that has everything both backends share."""
+    (root / "vs-plugins").mkdir(parents=True)
+    for name in ("mpv.exe", "VSScript.dll", "python.exe", "python312.dll"):
+        (root / name).write_bytes(b"x")
+    (root / "vs-plugins" / "MiscFilters.dll").write_bytes(b"x")
+    return root
+
+
+def _install_dlssg(root):
+    folder = root / "vs-plugins" / "dlssg"
+    folder.mkdir(parents=True)
+    (folder / "dlssg.dll").write_bytes(b"x")
+    (folder / "nvngx_dlssg.dll").write_bytes(b"x")
+
+
+def test_a_dlssg_tree_needs_no_rife_model_vsmlrt_or_tensorrt(monkeypatch, tmp_path):
+    from fluid_motion.core import runtime
+
+    monkeypatch.setattr(runtime, "available_vendors", lambda: {gpu.NVIDIA})
+    root = _player_tree(tmp_path / "mpv")
+
+    status = runtime.diagnose(root, backend=BACKEND_DLSSG)
+    assert not status.ready
+    missing = runtime.missing_labels(status)
+    assert missing == ["DLSS Frame Generation"], missing
+
+    # The plugin alone is not enough: without NVIDIA's runtime beside it the
+    # filter fails to create and mpv says only "could not init VS".
+    folder = root / "vs-plugins" / "dlssg"
+    folder.mkdir(parents=True)
+    (folder / "dlssg.dll").write_bytes(b"x")
+    assert not runtime.diagnose(root, backend=BACKEND_DLSSG).ready
+
+    (folder / "nvngx_dlssg.dll").write_bytes(b"x")
+    status = runtime.diagnose(root, backend=BACKEND_DLSSG)
+    assert status.ready, [c.to_dict() for c in status.checks if not c.ok]
+    # The same tree is still not ready for TensorRT: nothing was loosened there.
+    assert not runtime.diagnose(root, backend=BACKEND_TRT).ready
+
+
+def test_a_machine_without_nvidia_is_told_so(monkeypatch, tmp_path):
+    from fluid_motion.core import runtime
+
+    root = _player_tree(tmp_path / "mpv")
+    _install_dlssg(root)
+    monkeypatch.setattr(runtime, "available_vendors", lambda: {gpu.AMD})
+    status = runtime.diagnose(root, backend=BACKEND_DLSSG)
+    assert not status.ready
+    check = next(c for c in status.checks if c.id == "dlssg")
+    assert "NVIDIA" in check.detail
+    # A detection that failed is not evidence of a missing NVIDIA card.
+    monkeypatch.setattr(runtime, "available_vendors", lambda: set())
+    assert runtime.diagnose(root, backend=BACKEND_DLSSG).ready
+
+
+# -- applying ----------------------------------------------------------------
+def test_dlssg_never_pauses_playback_for_a_rebuild(monkeypatch, tmp_path):
+    """The pause covers a TensorRT engine compile. DLSSG compiles nothing, so
+    even a first apply -- which pauses on TensorRT -- must not."""
+    from pathlib import Path
+
+    from fluid_motion.config import Settings
+    from fluid_motion.core import watcher as watcher_mod
+
+    from test_config_runtime import _FakeIpc, _tick_engine
+
+    def run(backend_setting):
+        ipc = _FakeIpc({"container-fps": 23.976, "estimated-vf-fps": 23.976, "media-title": "a.mkv"})
+        settings = Settings(enabled=True, profile="2x", mpv_root=str(tmp_path), backend=backend_setting)
+        engine = _tick_engine(monkeypatch, settings, ipc)
+        monkeypatch.setattr(watcher_mod, "available_vendors", lambda: {gpu.NVIDIA})
+        calls = []
+
+        def fake_apply(ipc_, settings_, mpv_root, *, pause_for_rebuild=True, backend=None, **_kw):
+            calls.append((backend, pause_for_rebuild))
+            ipc_.command("vf", "add", "@fluid:vapoursynth")
+            return Path(mpv_root) / "shaders" / "fluid_rife.vpy"
+
+        monkeypatch.setattr(watcher_mod, "apply", fake_apply)
+        engine.tick()
+        return calls
+
+    assert run("nvidia") == [(BACKEND_TRT, True)], "control: TensorRT's first apply pauses"
+    assert run("dlssg") == [(BACKEND_DLSSG, False)]
+
+
+def test_the_osd_line_does_not_name_a_rife_model(monkeypatch, tmp_path):
+    from fluid_motion.config import Settings
+    from fluid_motion.core import inject
+
+    from test_osd_backend import _Ipc
+
+    monkeypatch.setattr(inject, "write_vpy", lambda *a, **kw: None)
+    monkeypatch.setattr(inject, "script_output_path", lambda root: tmp_path / "f.vpy")
+    ipc = _Ipc()
+    inject.apply(
+        ipc, Settings(profile="2x", rife_model=426), tmp_path, announce=True,
+        info={"container_fps": 24.0, "fps": 24.0, "display_fps": 60.0, "interpolation": False},
+        pid=None, backend=BACKEND_DLSSG,
+    )
+    line = ipc.texts[-1]
+    assert "DLSS" in line and "RIFE" not in line and "TensorRT" not in line, line

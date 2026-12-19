@@ -53,6 +53,7 @@ from fluid_motion.core.mpv_detect import PlayerProcess, find_mpv_executable, ite
 from fluid_motion.core.mpv_ipc import IpcError, MpvIpc, connect_pid
 from fluid_motion.core.runtime import RuntimeStatus, diagnose, missing_labels
 from fluid_motion.core.vs_script import (
+    BACKEND_DLSSG,
     BACKEND_NCNN,
     backend_label,
     effective_backend,
@@ -626,7 +627,13 @@ class Engine:
             apply(
                 ipc, settings, root,
                 announce=announce, info=info, pid=pid, backend=backend,
-                pause_for_rebuild=pause_for_rebuild,
+                # The rebuild pause exists for a TensorRT engine compile
+                # (§9.66-9.70): tens of seconds with mpv's core blocked.
+                # DLSSG compiles nothing -- creating the feature is
+                # immediate -- so pausing would only ever add a stop. The
+                # paused-player half of hold_for_rebuild (the refresh-seek
+                # storm guard) still runs with pause_playing=False.
+                pause_for_rebuild=pause_for_rebuild and backend != BACKEND_DLSSG,
             )
             # Publish before releasing the operation lock, otherwise a newer
             # remove can finish first and this worker resurrects its old key.
@@ -1012,7 +1019,8 @@ class Engine:
             # reading nobody consumes -- and on a machine that switched over
             # from TensorRT the directory is still full, which measured 6.4 ms
             # a scan, i.e. 382 ms/minute on the active cadence.
-            if backend == BACKEND_NCNN:
+            # DLSS Frame Generation builds no engine either.
+            if backend in (BACKEND_NCNN, BACKEND_DLSSG):
                 cache = CacheInfo(path=str(engine_cache_dir()))
                 self._engine_growing_until = 0.0
             else:

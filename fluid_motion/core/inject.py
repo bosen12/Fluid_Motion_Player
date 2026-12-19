@@ -11,6 +11,7 @@ from fluid_motion.core.gpu import available_vendors
 from fluid_motion.core.gpu import snapshot as gpu_snapshot
 from fluid_motion.core.mpv_ipc import COMMAND_TIMEOUT, IpcError, MpvIpc
 from fluid_motion.core.vs_script import (
+    BACKEND_DLSSG,
     RifeParams,
     backend_label,
     parse_fps,
@@ -986,10 +987,14 @@ def apply(
             # The backend that was actually resolved, not a hardcoded name:
             # this line said "TensorRT" on every machine, including the AMD
             # ones the ncnn path exists for.
-            ipc.command(
-                "show-text",
-                f"Fluid Motion  {rife_label(settings.rife_model)} {backend_label(backend)}",
+            # DLSS Frame Generation is not a RIFE model, so naming one would
+            # misreport what is running.
+            what = (
+                backend_label(backend)
+                if backend == BACKEND_DLSSG
+                else f"{rife_label(settings.rife_model)} {backend_label(backend)}"
             )
+            ipc.command("show-text", f"Fluid Motion  {what}")
         except IpcError:
             pass
     return script
