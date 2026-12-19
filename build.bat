@@ -9,6 +9,12 @@ rem bundle. Failing loudly when 3.14 is absent is the point.
 cd /d "%~dp0"
 py -3.14 -m pip install -r requirements.txt pyinstaller -q
 if errorlevel 1 goto :failed
+rem The DLSS Frame Generation plugin lands in fluid_motion\resources\dlssg,
+rem which the spec bundles. Built before PATH is narrowed below: it needs
+rem CMake and the MSVC tools. A release without it would offer the DLSS
+rem backend and then fail to install it, so a failed build stops here.
+powershell -NoProfile -ExecutionPolicy Bypass -File native\dlssg\build.ps1
+if errorlevel 1 goto :failed
 rem PyInstaller follows PATH while resolving DLL dependencies. Do not let the
 rem launching toolchain become part of the release: a Codex shell once added
 rem Poppler/libheif's ICU files to an unrelated build. py.exe is in SystemRoot;

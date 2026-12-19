@@ -30,10 +30,13 @@ const BACKENDS = [
   { id: "auto", label: "自動" },
   { id: "nvidia", label: "NVIDIA" },
   { id: "amd", label: "AMD" },
+  // NVIDIA's DLSS Frame Generation instead of RIFE. Never picked by 自動.
+  { id: "dlssg", label: "DLSS" },
 ];
 
 // state.backend is the *resolved* id from vs_script, not the setting.
 function backendLabel(resolved) {
+  if (resolved === "dlssg") return "DLSS Frame Generation";
   return resolved === "ncnn" ? "ncnn · Vulkan" : "TensorRT · CUDA";
 }
 
@@ -41,7 +44,15 @@ function backendLabel(resolved) {
 // an AMD machine too, where it named a runtime that is neither installed nor
 // wanted -- and told the user to install it.
 function backendName(resolved) {
+  if (resolved === "dlssg") return "DLSS 補幀";
   return resolved === "ncnn" ? "ncnn / Vulkan" : "TensorRT";
+}
+
+// What is interpolating, for the brand line and the engine line. DLSS Frame
+// Generation is not a RIFE model, so naming one there would misreport it.
+function engineName(state) {
+  if (state.backend === "dlssg") return backendLabel(state.backend);
+  return `${modelLabel(state.settings.rife_model)} · ${backendLabel(state.backend)}`;
 }
 
 const mock = {
@@ -320,7 +331,8 @@ function tickNumber(el, next) {
 function render(state) {
   const enabled = Boolean(state.settings.enabled);
   const connected = state.connected || 0;
-  $("brand-backend").textContent = `RIFE · ${backendLabel(state.backend)}`;
+  $("brand-backend").textContent =
+    state.backend === "dlssg" ? backendLabel(state.backend) : `RIFE · ${backendLabel(state.backend)}`;
   $("live").dataset.on = connected > 0 ? "true" : "false";
   $("live-text").textContent = connected > 0 ? "已接上 mpv" : "等待 mpv";
   // nvidia-smi is the only source of the live telemetry, but it is no longer
@@ -335,7 +347,8 @@ function render(state) {
     // The safe/accelerated badge is the RTX 50 CUDA-graph gate and says nothing
     // about ncnn, which has no CUDA graphs to turn off. Showing it there would
     // be a reading about a feature that is not in play.
-    if (!state.gpu.available || state.backend === "ncnn") {
+    // Nor about DLSS Frame Generation, which runs no CUDA graphs either.
+    if (!state.gpu.available || state.backend === "ncnn" || state.backend === "dlssg") {
       gpuMode.textContent = "";
       gpuMode.removeAttribute("data-mode");
     } else {
@@ -347,7 +360,8 @@ function render(state) {
   // ncnn compiles no engines, so the cache panel would sit at "尚無快取"
   // forever with two buttons for a folder nothing writes to.
   const cachePanel = $("cache-panel");
-  if (cachePanel) cachePanel.hidden = state.backend === "ncnn";
+  // Same for DLSS Frame Generation: nothing is compiled ahead of time.
+  if (cachePanel) cachePanel.hidden = state.backend === "ncnn" || state.backend === "dlssg";
 
   const player = (state.players || []).find((p) => p.connected) || (state.players || [])[0];
   const compiling = Boolean(state.engine_compiling);
@@ -394,6 +408,8 @@ function render(state) {
   renderPlayers(state.players || []);
   renderProfiles(state.settings.profile);
   renderModels(state.settings.rife_model);
+  // The RIFE model choice does nothing while DLSS Frame Generation runs.
+  $("models").hidden = state.backend === "dlssg";
   renderBackends(state.settings.backend, state.backend, state.adapters);
   renderChecks(state.runtime.checks);
 
@@ -447,9 +463,9 @@ function render(state) {
       ? `輸出偏低 · 目標 ${target} · 實測 ${outLabel} — 效能不足`
       : "輸出偏低 — 效能不足";
   } else if (connected === 0) {
-    engine.textContent = `${modelLabel(state.settings.rife_model)} · ${backendLabel(state.backend)} · 等待 mpv`;
+    engine.textContent = `${engineName(state)} · 等待 mpv`;
   } else {
-    engine.textContent = `${modelLabel(state.settings.rife_model)} · ${backendLabel(state.backend)} · 場景偵測已就緒`;
+    engine.textContent = `${engineName(state)} · 場景偵測已就緒`;
   }
 }
 

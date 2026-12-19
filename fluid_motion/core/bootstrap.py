@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import urllib.request
@@ -9,13 +10,32 @@ from pathlib import Path
 
 from fluid_motion.core.gpu import available_vendors
 from fluid_motion.core.proc import run_hidden
-from fluid_motion.core.vs_script import BACKEND_NCNN, resolve_backend
+from fluid_motion.core.vs_script import (
+    BACKEND_DLSSG,
+    BACKEND_NCNN,
+    DLSSG_DIR,
+    DLSSG_PLUGIN,
+    DLSSG_RUNTIME,
+    resolve_backend,
+)
 from fluid_motion.paths import download_dir, resources_dir
 
 VSMLRT_TAG = "v15.16"
 GITHUB_VSMLRT = f"https://github.com/AmusementClub/vs-mlrt/releases/download/{VSMLRT_TAG}"
 GITHUB_MODELS = "https://github.com/AmusementClub/vs-mlrt/releases/download/external-models"
 SEVENZR = "https://www.7-zip.org/a/7zr.exe"
+
+# NVIDIA's DLSS Frame Generation runtime, from NVIDIA's own repository at the
+# exact commit native/dlssg was built and measured against ("DLSS 310.9.16
+# SDK"). Fetched rather than bundled: the RTX SDKs license lets it travel only
+# as part of an application, and fetching keeps it out of this repository and
+# out of the exe the way TensorRT already is. The hash is the file the plugin
+# was validated with -- anything else is refused, not installed.
+DLSSG_RUNTIME_URL = (
+    "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689"
+    "/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
+)
+DLSSG_RUNTIME_SHA256 = "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7"
 # misc.SCDetect drives the scene-change check every generated .vpy makes, but
 # MiscFilters was split out of the VapourSynth core (it is not in the portable
 # package's vs-coreplugins either), so it has to be fetched separately. 19 KB.
@@ -238,6 +258,9 @@ def _install_accelerator(
     through the display driver the machine already has. Verified against the
     v15.16 release listing rather than assumed.
     """
+    if backend == BACKEND_DLSSG:
+        install_dlssg(mpv_root, cache, cb)
+        return
     if backend == BACKEND_NCNN:
         _progress(cb, "準備 ncnn / Vulkan 執行環境…", 0.02)
         arc = cache / f"VSNCNN-Windows-x64.{VSMLRT_TAG}.7z"
@@ -278,6 +301,49 @@ def _install_accelerator(
     vsmlrt_src = vs_plugins / "vsmlrt.py"
     if vsmlrt_src.is_file():
         shutil.copy2(vsmlrt_src, mpv_root / "vsmlrt.py")
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def install_dlssg(mpv_root: Path, cache: Path, cb: Progress | None = None) -> Path:
+    """The plugin this app ships, and NVIDIA's runtime beside it.
+
+    Both go into vs-plugins/dlssg, not vs-plugins: VapourSynth autoloads every
+    DLL in vs-plugins and nvngx_dlssg.dll is not a plugin, and the plugin
+    gives NGX its own folder to find the runtime in. Returns that folder.
+    """
+    folder = Path(mpv_root).joinpath(*DLSSG_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    shipped = resources_dir() / "dlssg" / DLSSG_PLUGIN
+    if not shipped.is_file():
+        # A source checkout that never ran native/dlssg/build.ps1, or a build
+        # made without it. Said plainly: the alternative is an install that
+        # "succeeds" and a filter mpv can only report as "could not init VS".
+        raise RuntimeError("這個版本沒有附帶 DLSS 補幀外掛（dlssg.dll）")
+    _progress(cb, "安裝 DLSS 補幀外掛…", 0.05)
+    shutil.copy2(shipped, folder / DLSSG_PLUGIN)
+
+    dest = folder / DLSSG_RUNTIME
+    if dest.is_file() and _sha256(dest) == DLSSG_RUNTIME_SHA256:
+        _progress(cb, "NVIDIA DLSS 執行檔已就緒", 0.50)
+        return folder
+    arc = cache / f"nvngx_dlssg-{DLSSG_RUNTIME_SHA256[:12]}.dll"
+    _download(DLSSG_RUNTIME_URL, arc, cb, "NVIDIA DLSS Frame Generation", (0.06, 0.50))
+    got = _sha256(arc)
+    if got != DLSSG_RUNTIME_SHA256:
+        # Removed, so the "already cached" check in _download cannot hand the
+        # same wrong bytes back on the next attempt.
+        arc.unlink(missing_ok=True)
+        raise RuntimeError(f"nvngx_dlssg.dll 的 SHA-256 不符（{got[:12]}…），沒有安裝")
+    shutil.copy2(arc, dest)
+    return folder
 
 
 def install_runtime(
@@ -324,6 +390,13 @@ def install_runtime(
         if found.is_file():
             shutil.copy2(found, vs_plugins / "MiscFilters.dll")
         shutil.rmtree(misc_tmp, ignore_errors=True)
+
+    if backend == BACKEND_DLSSG:
+        # Nothing below is for DLSS Frame Generation: vsmlrt.py and the RIFE
+        # models only serve the RIFE backends.
+        _ensure_python_pth(mpv_root)
+        _progress(cb, "執行環境已就緒。請重新開啟 mpv。", 1.0)
+        return
 
     scripts_arc = cache / f"scripts.{VSMLRT_TAG}.7z"
     _download(f"{GITHUB_VSMLRT}/scripts.{VSMLRT_TAG}.7z", scripts_arc, cb, "vsmlrt.py", (0.62, 0.66))

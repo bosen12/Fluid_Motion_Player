@@ -285,3 +285,150 @@ def test_the_osd_line_does_not_name_a_rife_model(monkeypatch, tmp_path):
     )
     line = ipc.texts[-1]
     assert "DLSS" in line and "RIFE" not in line and "TensorRT" not in line, line
+
+
+# -- installing --------------------------------------------------------------
+def _fake_install_env(monkeypatch, tmp_path, payload=b"nvidia runtime bytes", ship_plugin=True):
+    import hashlib
+
+    from fluid_motion.core import bootstrap
+
+    from test_backend_readiness import _record_downloads
+
+    urls = _record_downloads(monkeypatch, tmp_path)
+
+    def fake_download(url, dest, cb, label, span):
+        urls.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(payload)
+
+    monkeypatch.setattr(bootstrap, "_download", fake_download)
+    monkeypatch.setattr(bootstrap, "DLSSG_RUNTIME_SHA256", hashlib.sha256(b"nvidia runtime bytes").hexdigest())
+    res = tmp_path / "resources"
+    if ship_plugin:
+        (res / "dlssg").mkdir(parents=True)
+        (res / "dlssg" / "dlssg.dll").write_bytes(b"our plugin")
+    monkeypatch.setattr(bootstrap, "resources_dir", lambda: res)
+    return urls
+
+
+def test_a_dlssg_install_fetches_nothing_rife_needs(monkeypatch, tmp_path):
+    """TensorRT and CUDA are 2.6 GB, the RIFE models more: none of it is used
+    by DLSS Frame Generation."""
+    from fluid_motion.core.bootstrap import DLSSG_RUNTIME_URL, install_runtime
+
+    urls = _fake_install_env(monkeypatch, tmp_path)
+    install_runtime(tmp_path / "mpv", backend=BACKEND_DLSSG)
+
+    joined = " ".join(urls)
+    assert DLSSG_RUNTIME_URL in urls
+    assert "raw.githubusercontent.com/NVIDIA/DLSS/" in DLSSG_RUNTIME_URL
+    for rife_only in ("tensorrt", "VSNCNN", "models.", "scripts.", "rife_v"):
+        assert rife_only not in joined, f"a DLSS install fetched {rife_only}"
+    folder = tmp_path / "mpv" / "vs-plugins" / "dlssg"
+    assert (folder / "dlssg.dll").read_bytes() == b"our plugin"
+    assert (folder / "nvngx_dlssg.dll").read_bytes() == b"nvidia runtime bytes"
+    # Not loose in vs-plugins, where VapourSynth would try to autoload it.
+    assert not (tmp_path / "mpv" / "vs-plugins" / "nvngx_dlssg.dll").exists()
+
+
+def test_a_runtime_that_is_not_the_validated_file_is_refused(monkeypatch, tmp_path):
+    import pytest
+
+    from fluid_motion.core.bootstrap import install_dlssg
+
+    _fake_install_env(monkeypatch, tmp_path, payload=b"something else")
+    cache = tmp_path / "cache"
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        install_dlssg(tmp_path / "mpv", cache)
+    assert not (tmp_path / "mpv" / "vs-plugins" / "dlssg" / "nvngx_dlssg.dll").exists()
+    # And not left in the cache for the next attempt to "find".
+    assert not list(cache.glob("nvngx_dlssg-*"))
+
+
+def test_a_build_without_the_plugin_says_so(monkeypatch, tmp_path):
+    import pytest
+
+    from fluid_motion.core.bootstrap import install_dlssg
+
+    urls = _fake_install_env(monkeypatch, tmp_path, ship_plugin=False)
+    with pytest.raises(RuntimeError, match="dlssg.dll"):
+        install_dlssg(tmp_path / "mpv", tmp_path / "cache")
+    assert urls == [], "downloaded NVIDIA's runtime for a plugin that is not there"
+
+
+def test_an_installed_runtime_is_not_fetched_again(monkeypatch, tmp_path):
+    from fluid_motion.core.bootstrap import install_dlssg
+
+    urls = _fake_install_env(monkeypatch, tmp_path)
+    install_dlssg(tmp_path / "mpv", tmp_path / "cache")
+    urls.clear()
+    install_dlssg(tmp_path / "mpv", tmp_path / "cache")
+    assert urls == []
+
+
+# -- the panel ---------------------------------------------------------------
+_UI_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const ctx = {
+  window: { addEventListener: () => {} },
+  document: { addEventListener: () => {}, getElementById: () => null },
+  console, setInterval: () => 0, Promise,
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(process.argv[process.argv.length - 1], "utf8"), ctx);
+const run = (src) => vm.runInContext(src, ctx);
+const dlssg = { backend: "dlssg", settings: { rife_model: 426 } };
+const trt = { backend: "trt", settings: { rife_model: 426 } };
+process.stdout.write(JSON.stringify({
+  chips: run("BACKENDS.map((b) => b.id)"),
+  label: run("backendLabel('dlssg')"),
+  name: run("backendName('dlssg')"),
+  engine_dlssg: run(`engineName(${JSON.stringify(dlssg)})`),
+  engine_trt: run(`engineName(${JSON.stringify(trt)})`),
+}));
+"""
+
+
+def test_the_panel_offers_dlss_and_does_not_call_it_rife():
+    """Runs the real app.js under node, like test_ui_startup.py."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from fluid_motion.paths import ui_dir
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node to run app.js")
+    proc = subprocess.run([node, "-e", _UI_HARNESS, "--", str(ui_dir() / "app.js")],
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    # The chip ids are what set_backend() sends, so they must be settings the
+    # Python side accepts -- a chip it rejects would silently do nothing.
+    assert out["chips"] == list(BACKEND_SETTINGS)
+    assert out["label"] == backend_label(BACKEND_DLSSG)
+    assert "DLSS" in out["name"]
+    assert "RIFE" not in out["engine_dlssg"] and "DLSS" in out["engine_dlssg"]
+    assert out["engine_trt"].startswith("RIFE"), "control: the RIFE line is unchanged"
+
+
+def test_the_release_build_makes_the_plugin_before_it_bundles():
+    """The spec bundles fluid_motion/resources as found. A release built
+    without running native/dlssg/build.ps1 first would offer the DLSS backend
+    and then fail to install it ("沒有附帶 DLSS 補幀外掛")."""
+    from pathlib import Path
+
+    import fluid_motion
+
+    bat = (Path(fluid_motion.__file__).resolve().parent.parent / "build.bat").read_text(encoding="utf-8")
+    lines = [line.strip().lower() for line in bat.splitlines()]
+    native = next(i for i, line in enumerate(lines) if "native\\dlssg\\build.ps1" in line)
+    assert lines[native + 1] == "if errorlevel 1 goto :failed"
+    pyi = next(i for i, line in enumerate(lines) if "-m pyinstaller" in line)
+    path = next(i for i, line in enumerate(lines) if line.startswith('set "path=%systemroot%'))
+    assert native < path < pyi, "the plugin must be built before PATH loses the toolchain"
