@@ -2214,3 +2214,67 @@ def test_a_seek_the_watcher_never_saw_still_puts_the_filter_back_without_a_pause
     ipc.vf = []
     engine.tick()
     assert calls[-2:] == [True, True]
+
+
+def test_a_seen_seek_that_lands_in_the_next_file_still_pauses_for_its_rebuild(
+    monkeypatch, tmp_path
+):
+    """Seeking past the end of an episode -- skipping the credits -- moves mpv
+    on to the next playlist entry while the seek has the filter off.
+    zz-fluid-ipc.lua holds a file change only when the filter is attached, so
+    that load is not paused by anyone, and the re-apply carries the seek's
+    exemption (_seek_dropped == key) to a file it was never applied to. 1.6.18
+    put the filter back unpaused, and a next episode at a new resolution
+    compiled its engine for ~40 s while playing. Path 2 (the unseen seek)
+    already compared files; a seek the tick did see did not."""
+    from fluid_motion.core import watcher as watcher_mod
+
+    ipc = _FakeIpc(
+        {"container-fps": 23.976, "estimated-vf-fps": 23.976, "media-title": "ep01.mkv"}
+    )
+    settings = Settings(enabled=True, profile="2x", mpv_root=str(tmp_path))
+    engine = _tick_engine(monkeypatch, settings, ipc)
+    calls: list[bool] = []
+
+    def fake_apply(ipc_, settings_, mpv_root, *, pause_for_rebuild=True, **_kw):
+        calls.append(pause_for_rebuild)
+        ipc_.command("vf", "add", "@fluid:vapoursynth")
+        return Path(mpv_root) / "shaders" / "fluid_rife.vpy"
+
+    def seen_seek():
+        monkeypatch.setattr(engine, "_held_off", lambda pid=0, seeking=False: True)
+        engine.tick()
+        ipc.vf = []
+
+    def settled():
+        monkeypatch.setattr(engine, "_held_off", lambda pid=0, seeking=False: False)
+        engine.tick()
+
+    monkeypatch.setattr(watcher_mod, "apply", fake_apply)
+    engine.tick()
+    assert calls == [True]
+
+    # Control: a seen seek within the same file is still put back unpaused.
+    seen_seek()
+    settled()
+    assert calls[-1] is False
+
+    # The seek ran off the end and mpv is on the next episode now.
+    seen_seek()
+    ipc.props["media-title"] = "ep02.mkv"
+    settled()
+    assert calls[-1] is True, "a new file was put back without the rebuild pause"
+
+    # A name that did not arrive is not evidence of another file: mpv is busy
+    # right after a seek, and pausing on every such read is what 1.6.17 fixed.
+    seen_seek()
+    ipc.props["media-title"] = None
+    settled()
+    assert calls[-1] is False
+
+    # Nor is a name that did not arrive at the apply: the last re-apply above
+    # was recorded for an unnamed file, and nothing says this one differs.
+    seen_seek()
+    ipc.props["media-title"] = "ep02.mkv"
+    settled()
+    assert calls[-1] is False

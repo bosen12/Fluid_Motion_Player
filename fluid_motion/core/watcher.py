@@ -676,13 +676,29 @@ class Engine:
         still holds, for the same file. A new file is not a seek -- its
         resolution may need an engine compiled -- and an unnamed one cannot
         be shown to be the same file.
+
+        The same-file check covers a seek the tick *did* see as well. Seeking
+        past the end of an episode -- skipping the credits -- moves mpv on to
+        the next playlist entry while the filter is off. zz-fluid-ipc.lua only
+        holds a file change when the filter is attached, so nothing pauses
+        that load, and the re-apply arrives here with _seek_dropped == key for
+        a file it was never applied to. 1.6.18 let that through unpaused: a
+        next episode at a new resolution compiled its engine for ~40 s while
+        playing, the underruns 1.6.15 exists to prevent.
+
+        For a seen seek only a *named* difference counts. An empty name is a
+        read that did not arrive as often as anything else -- mpv's core is
+        busy rebuilding VapourSynth right after a seek -- and treating it as
+        "another file" would bring back the needless pause 1.6.17 removed.
         """
         with self._lock:
             dropped = self._seek_dropped.get(pid)
             media = self._applied_media.get(pid)
+        current = str(info.get("media") or "")
+        if current and media and media != current:
+            return False
         if dropped == key:
             return True
-        current = str(info.get("media") or "")
         return applied == key and bool(current) and media == current
 
     def _remove_from(self, pid: int, ipc: MpvIpc, *, announce: bool = False, wait: float = -1) -> bool:
