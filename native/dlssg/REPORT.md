@@ -77,17 +77,36 @@ mpv（C:\mpv）內建的 VapourSynth R70。分支 `dlssg-probe`。
   FM 要保留 RIFE 當後備。
 - mpv 編碼測試的最後兩幀少了（SCDetect 在檔尾需要多看一幀），只影響測試輸出的尾端，播放不受影響。
 
-## 接進 FM 的草圖（建議的下一步）
+## 已接進 FM（分支 `dlssg-probe`）
 
-1. **外掛**：把這個原型整理成正式的 `dlssg.dll` VapourSynth 外掛，**直接吃 YUV**，在 GPU 上做 YUV↔RGB，
-   省掉 zimg 在 CPU 上的轉換（4K 的主要成本）；再把上傳與上一對的讀回重疊（雙緩衝），把 4K 3×／4× 拉進即時。
-2. **`vs_script.render_vpy`**：新增 `backend == "dlssg"` 分支。沿用現有的 `SCDetect` + `CopyFrameProps`，
-   把 `RIFE(...)` 換成 `core.dlssg.Interpolate(clip, multi=MULTI)`；`multi` 受 GPU 的 MultiFrameCountMax 限制。
-3. **`resolve_backend` / `gpu.py`**：只在 NVIDIA、RTX 40 以上、且 `nvngx_dlssg.dll` 已安裝時提供；其他情況維持 RIFE。
-   AMD 規則（§CLAUDE.md 的三條）不變。
-4. **watcher**：DLSS-G 沒有 engine 編譯，`hold_for_rebuild` 的暫停對它來說只會多停一下。`pause_for_rebuild` 應該對這個後端關掉。
-5. **安裝器**：`bootstrap` 下載 `nvngx_dlssg.dll`（NVIDIA GitHub，固定 commit，核對 SHA-256 與簽章），放在外掛旁邊。
-6. **授權**：上面那三件事（GPL 例外、署名、執行檔散布方式）跟著第一個發行版一起做。
+推論後端多一個「DLSS」（`backend = "dlssg"`），只有手動選才會用到。`render_vpy` 產生 DLSSG 腳本（沿用 SCDetect 與色彩處理，
+倍數超過 GPU 上限時外掛夾住、輸出幀率回讀）；`diagnose()` 只要外掛、NVIDIA 執行檔與 NVIDIA 顯示卡；`bootstrap` 從
+NVIDIA 官方 GitHub 下載並核對 SHA-256，不下載 TensorRT 與 RIFE 模型；面板不再寫 RIFE 模型名；`build.bat` 先建外掛。
+
+**完整 FM（含 watcher）對真 mpv 的端對端**（C:\mpv 設定、聲音輸出音量 0、1080p 23.976 fps、2×、10 次真人節奏的 seek）：
+
+| | 第一版 | 修正後 |
+|---|---|---|
+| 補幀開始 | 6.0 s，沒暫停 | 3.2 s，暫停一次後自動繼續 |
+| 穩態輸出 | 48.0 fps | 48.0 fps（掉幀 3） |
+| seek 後 VapourSynth 重建 | 約 0.94 s | 0.008–0.019 s |
+| seek 後恢復補幀 | 2.5–3.3 s | 1.46–1.85 s（RIFE 1.6.18：2.5–2.9 s） |
+| underrun ／ 影音不同步 | 24 ／ 10 | 0 ／ 0 |
+
+第一版的兩個錯都是這個測試抓到的，單元測試抓不到：
+
+1. mpv 每次 seek 都重建濾鏡，外掛每次重建 D3D12 裝置、NGX 與 DLSSG 功能（0.88–1.10 s），mpv 核心卡住就爆音。
+   外掛現在在行程內保留一個閒置實例（並釘住 DLL），重建只要重置歷史。
+2. 「不編 engine 所以不必暫停」是錯的：第一次套用卡 3.7 s（VapourSynth 啟動加 NGX）。撤回特例，和 TensorRT 同一套規則。
+
+## 還沒做的（建議的下一步）
+
+1. **授權，發行前必做**：FM 改 GPL 時加第 7 條附加許可；介面註明使用 NVIDIA DLSS 並放 NVIDIA 商標（啟動畫面或「關於」）；
+   網站或宣傳上的商標使用要先送審。
+2. **外掛直接吃 YUV**，在 GPU 上做 YUV↔RGB，省掉 zimg 在 CPU 上的轉換（4K 的主要成本），並把上傳與讀回重疊，
+   把 4K 3×／4× 拉進即時。10-bit 片源（Hi10P）目前經過 8-bit RGB，DLSSG 的 R10G10B10A2 後備緩衝可以保住精度。
+3. **和 RIFE 的畫質並排**、動畫的一拍二與平塗：目前只有合成片。
+4. RTX 40 只有 2×、RTX 30 與 AMD 不能用：面板可以在偵測到不支援的顯示卡時把「DLSS」選項灰掉。
 
 ## 怎麼重現
 
