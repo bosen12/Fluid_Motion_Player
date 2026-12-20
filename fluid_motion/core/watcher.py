@@ -627,13 +627,13 @@ class Engine:
             apply(
                 ipc, settings, root,
                 announce=announce, info=info, pid=pid, backend=backend,
-                # The rebuild pause exists for a TensorRT engine compile
-                # (§9.66-9.70): tens of seconds with mpv's core blocked.
-                # DLSSG compiles nothing -- creating the feature is
-                # immediate -- so pausing would only ever add a stop. The
-                # paused-player half of hold_for_rebuild (the refresh-seek
-                # storm guard) still runs with pause_playing=False.
-                pause_for_rebuild=pause_for_rebuild and backend != BACKEND_DLSSG,
+                # DLSSG is not exempt, though it compiles no engine. Its
+                # first apply still blocked mpv's core for 3.7 s (VapourSynth
+                # starting, then the D3D12 device and NGX: 0.9-1.1 s of that)
+                # and the full-FM run logged an underrun right after it. A
+                # re-apply after a seek reuses the plugin's interpolator, and
+                # _put_back already lets that one through unpaused.
+                pause_for_rebuild=pause_for_rebuild,
             )
             # Publish before releasing the operation lock, otherwise a newer
             # remove can finish first and this worker resurrects its old key.

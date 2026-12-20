@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -94,7 +95,9 @@ int main(int argc, char** argv) {
     try {
         const std::wstring dir = exe_dir();
         CreateDirectoryW((dir + L"\\ngx_logs").c_str(), nullptr);
+        const auto tInit = std::chrono::steady_clock::now();
         Interpolator interp(w, h, asked, dir, dir + L"\\ngx_logs");
+        std::printf("init: %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tInit).count());
         const uint32_t multi = interp.multi();  // capped at the GPU's DLSSG limit
         std::printf("adapter: %s  DLSSG MultiFrameCountMax=%u (up to %ux)  multi=%u (asked %u) every=%u\n",
                     interp.adapterName().c_str(), interp.multiFrameCountMax(), interp.multiFrameCountMax() + 1,

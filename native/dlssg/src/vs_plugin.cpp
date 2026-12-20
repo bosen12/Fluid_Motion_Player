@@ -29,11 +29,61 @@
 
 namespace {
 
+// One idle interpolator survives a filter's destruction, for the next one.
+//
+// mpv rebuilds the VapourSynth filter on every seek: the script runs again
+// and this plugin's filter is freed and created anew. Creating an
+// Interpolator -- D3D12 device, NGX init, DLSSG feature -- measured 0.88-1.10
+// s, and mpv's core is blocked for all of it: in a full-FM run every seek was
+// followed by an audio underrun (24 underruns, 10 A/V desyncs over 10 seeks
+// and one start; RIFE in the same test: 0). Kept here instead, the rebuild
+// only re-primes DLSSG's history with a reset.
+//
+// Only one is kept, for the size and multi it was made for; another size
+// frees it first so VRAM does not grow with every resolution played. The
+// module pins itself so VapourSynth tearing a core down cannot unload it, and
+// the pool is never destroyed: at process exit the OS reclaims it, rather
+// than NGX being shut down from a DLL detach.
+struct Pool {
+    std::mutex lock;
+    std::unique_ptr<dlssg_probe::Interpolator> idle;
+    int idleAsked = 0;  // the multi it was requested with (multi() may be lower)
+};
+
+Pool& pool() {
+    static Pool* p = new Pool;
+    return *p;
+}
+
+void pin_module() {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&pin_module), &self);
+}
+
+std::unique_ptr<dlssg_probe::Interpolator> acquire(int w, int h, int multi, const std::wstring& dir) {
+    {
+        std::lock_guard<std::mutex> g(pool().lock);
+        auto& idle = pool().idle;
+        if (idle && int(idle->width()) == w && int(idle->height()) == h && pool().idleAsked == multi)
+            return std::move(idle);
+        idle.reset();
+    }
+    return std::make_unique<dlssg_probe::Interpolator>(uint32_t(w), uint32_t(h), uint32_t(multi), dir, dir);
+}
+
+void release(std::unique_ptr<dlssg_probe::Interpolator> interp, int asked) {
+    std::lock_guard<std::mutex> g(pool().lock);
+    pool().idle = std::move(interp);
+    pool().idleAsked = asked;
+}
+
 struct Data {
     VSNode* node = nullptr;
     VSVideoInfo vi{};
     int inFrames = 0;
     int multi = 2;
+    int asked = 2;
     std::unique_ptr<dlssg_probe::Interpolator> interp;
     std::mutex lock;
     int lastFed = -1;  // source frame DLSSG holds as its history
@@ -163,6 +213,7 @@ void VS_CC free_filter(void* instanceData, VSCore*, const VSAPI* api) {
     auto* d = static_cast<Data*>(instanceData);
     drop_cache(d, api);
     api->freeNode(d->node);
+    if (d->interp) release(std::move(d->interp), d->asked);
     delete d;
 }
 
@@ -184,10 +235,9 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
     if (d->multi < 2 || d->multi > 6) return fail("multi must be 2..6");
     if (vi->numFrames < 1) return fail("empty clip");
 
+    d->asked = d->multi;
     try {
-        const std::wstring dir = module_dir();
-        d->interp = std::make_unique<dlssg_probe::Interpolator>(uint32_t(vi->width), uint32_t(vi->height),
-                                                                uint32_t(d->multi), dir, dir);
+        d->interp = acquire(vi->width, vi->height, d->multi, module_dir());
     } catch (const std::exception& e) {
         return fail(e.what());
     }
@@ -206,6 +256,7 @@ void VS_CC create(const VSMap* in, VSMap* out, void*, VSCore* core, const VSAPI*
 }  // namespace
 
 VS_EXTERNAL_API(void) VapourSynthPluginInit2(VSPlugin* plugin, const VSPLUGINAPI* vspapi) {
+    pin_module();
     vspapi->configPlugin("com.fluidmotion.dlssg", "dlssg", "DLSS Frame Generation for video (probe)",
                          VS_MAKE_VERSION(0, 2), VAPOURSYNTH_API_VERSION, 0, plugin);
     vspapi->registerFunction("Interpolate", "clip:vnode;multi:int:opt;", "clip:vnode;", create, nullptr, plugin);

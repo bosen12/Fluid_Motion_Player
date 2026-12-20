@@ -239,9 +239,12 @@ def test_a_machine_without_nvidia_is_told_so(monkeypatch, tmp_path):
 
 
 # -- applying ----------------------------------------------------------------
-def test_dlssg_never_pauses_playback_for_a_rebuild(monkeypatch, tmp_path):
-    """The pause covers a TensorRT engine compile. DLSSG compiles nothing, so
-    even a first apply -- which pauses on TensorRT -- must not."""
+def test_dlssg_pauses_its_first_apply_like_tensorrt(monkeypatch, tmp_path):
+    """DLSSG compiles no engine, and the first version exempted it from the
+    rebuild pause on that ground. The full-FM run disproved it: the first apply
+    blocked mpv's core for 3.7 s (VapourSynth start plus 0.9-1.1 s of D3D12
+    device and NGX init) and an audio underrun followed. It follows the same
+    rule as TensorRT; seek re-applies are let through by _put_back."""
     from pathlib import Path
 
     from fluid_motion.config import Settings
@@ -266,7 +269,7 @@ def test_dlssg_never_pauses_playback_for_a_rebuild(monkeypatch, tmp_path):
         return calls
 
     assert run("nvidia") == [(BACKEND_TRT, True)], "control: TensorRT's first apply pauses"
-    assert run("dlssg") == [(BACKEND_DLSSG, False)]
+    assert run("dlssg") == [(BACKEND_DLSSG, True)]
 
 
 def test_the_osd_line_does_not_name_a_rife_model(monkeypatch, tmp_path):
