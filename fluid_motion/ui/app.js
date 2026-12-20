@@ -244,6 +244,9 @@ function renderBackends(active, resolved, adapters) {
   root.title = names
     ? `偵測到:${names}\n目前使用:${backendLabel(resolved)}`
     : `目前使用:${backendLabel(resolved)}`;
+  // The NVIDIA RTX SDKs License asks applications using the DLSS SDK to say
+  // so. Text only: the NVIDIA marks themselves need NVIDIA's approval first.
+  if (resolved === "dlssg") root.title += "\n使用 NVIDIA DLSS SDK（NVIDIA 與 DLSS 為 NVIDIA Corporation 的商標）";
 }
 
 function renderScenePresets(value) {

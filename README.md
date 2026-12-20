@@ -34,6 +34,12 @@ backend your GPU can use.
     useful — attach `%APPDATA%\FluidMotion\fluid_debug.log`.
   - A machine with both reports both; NVIDIA wins, and you can override it in
     the app.
+  - **DLSS** (optional, NVIDIA RTX 40 and later) — NVIDIA DLSS Frame
+    Generation instead of RIFE, chosen by hand in the panel and never picked
+    automatically. RTX 40 generates 2x, RTX 50 up to 6x. No engine to compile;
+    the install is two small files, not 3.5 GB. Measured on an RTX 5070 Ti:
+    1080p 2x–4x and 4K 2x run in real time. Uses the NVIDIA DLSS SDK — see
+    [NOTICE](NOTICE) and `native/dlssg/REPORT.md`.
 - Any mpv-based player — plain [mpv](https://mpv.io), mpv.net, or a host that
   embeds libmpv such as [AX Player](https://github.com/bosen12/AX_Player)
 
@@ -133,6 +139,11 @@ Windows 即時補幀管理器：用 **RIFE** 對 **mpv** 補幀，依顯示卡�
     補幀,沒有任何執行期證據。如果你試了,**不論成功或失敗都請回報**——附上
     `%APPDATA%\FluidMotion\fluid_debug.log` 即可。
   - 兩張都有的機器兩者都會偵測到,**以 NVIDIA 優先**,也可以在程式裡手動指定。
+  - **DLSS**（選用，NVIDIA RTX 40 系列以上）—— 用 NVIDIA DLSS Frame Generation
+    取代 RIFE，要在面板手動選，自動偵測不會選它。RTX 40 只能 2 倍，RTX 50 最多 6 倍。
+    不必編譯 engine，安裝只有兩個小檔案，不是 3.5 GB。RTX 5070 Ti 實測：1080p
+    2–4 倍、4K 2 倍都能即時。使用 NVIDIA DLSS SDK，見 [NOTICE](NOTICE) 與
+    `native/dlssg/REPORT.md`。
 - 任何以 mpv 為基礎的播放器——原生 [mpv](https://mpv.io)、mpv.net，或內嵌
   libmpv 的殼（例如 [AX Player](https://github.com/bosen12/AX_Player)）
 

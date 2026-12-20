@@ -179,6 +179,7 @@
           <li><strong>Windows 10 / 11 x64</strong></li>
           <li><strong>NVIDIA 顯示卡</strong><span>TensorRT；建議 RTX 20 系列以後。這是有實測數據的路徑。</span></li>
           <li><strong>或 AMD 顯示卡</strong><span>ncnn / Vulkan。<strong>⚠️ 未經 AMD 實機驗證</strong> —— 這個專案沒有人有 AMD 顯示卡，程式路徑完整、安裝流程也驗證過，但 RIFE 到底能不能在 AMD GPU 上補幀，沒有任何執行期證據。如果你試了，不論成功或失敗都請回報，附上 <code>%APPDATA%\FluidMotion\fluid_debug.log</code> 即可。兩張都有的機器以 NVIDIA 優先，也可以在程式裡手動指定。</span></li>
+          <li><strong>選用：DLSS 補幀</strong><span>NVIDIA RTX 40 系列以上，可在程式裡改用 NVIDIA DLSS Frame Generation 取代 RIFE（RTX 40 為 2 倍、RTX 50 最多 6 倍），不必編譯 engine。使用 NVIDIA DLSS SDK；NVIDIA 與 DLSS 為 NVIDIA Corporation 的商標。</span></li>
           <li><strong>任何以 mpv 為基礎的播放器</strong><span>原生 mpv、mpv.net，或內嵌 libmpv 的殼，例如 <a href="https://github.com/bosen12/AX_Player">AX Player</a></span></li>
         </ul>
         <p class="req__note">

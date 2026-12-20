@@ -19,3 +19,12 @@ Fluid Motion includes or downloads third-party components:
 - NVIDIA TensorRT and CUDA runtime
   Downloaded on first-run setup from vs-mlrt releases.
   Subject to NVIDIA's own licenses. Not covered by this project's MIT license.
+
+- NVIDIA DLSS SDK (DLSS Frame Generation)
+  https://github.com/NVIDIA/DLSS
+  The optional "DLSS" backend uses NVIDIA DLSS Frame Generation through the
+  NVIDIA DLSS SDK 310.9.16. The dlssg VapourSynth plugin bundled with this app
+  (built from native/dlssg) links the SDK's NGX loader; nvngx_dlssg.dll is
+  downloaded from NVIDIA's repository during setup and checked against a
+  pinned SHA-256. Subject to the NVIDIA RTX SDKs License. Not covered by this
+  project's MIT license. NVIDIA and DLSS are trademarks of NVIDIA Corporation.
